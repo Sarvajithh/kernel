@@ -1,98 +1,44 @@
-import triton
+"""Stable row-wise softmax implemented with one Triton program per row."""
+
 import torch
-
+import triton
 import triton.language as tl
-from triton.runtime import driver
 
-DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
-def is_hip():
-    return triton.runtime.driver.active.get_current_target().backend == "hip"
+def naive_softmax(x: torch.Tensor) -> torch.Tensor:
+    """Simple PyTorch reference implementation."""
+    return torch.softmax(x, dim=-1)
 
-def is_cdna():
-    return is_hip() and triton.runtime.driver.active.get_current_target().arch in ('gfx940', 'gfx941', 'gfx942', 'gfx90a')
-
-def naive_softmax(x):
-    """ Row-wise softmax of X using native pytorch"""
-
-    # read MN elements; write M elements
-    x_max = x.max(dim=1)[0]
-    # read MN+M elements; write MN elements
-    z = x - x_max[:, None]
-
-    num = torch.exp(z)
-    denom = num.sum(dim=1)
-
-    ret = num / denom[:, None]
-    return ret
 
 @triton.jit
-
-def softmax_kernel(output_ptr, input_ptr, input_row_stride, output_row_stride, n_rows, n_cols, BLOCK_SIZE: tl.constexpr, num_stages : tl.constexpr):
-    row_start = tl.program_id(0)
-    row_step = tl.num_programs(0)
-
-    for row_idx in tl.range(row_start, n_rows, row_step, num_stages = num_stages):
-        row_start_ptr = input_ptr + row_idx * input_row_stride
-
-        col_offsets = tl.arange(0,BLOCK_SIZE)
-        input_ptrs = row_start_ptr + col_offsets
-
-        mask = col_offsets < n_cols
-        row = tl.load(input_ptrs, mask = mask, other=-float('inf'))
-        
-        row_minus_max = row - tl.max(row, axis=0)
-        num = tl.exp(row_minus_max)
-        denom = tl.sum(num, axis=0)
-        softmax_output = num / denom 
-
-        output_row_start_ptr = output_ptr + row_idx * output_row_stride
-        output_ptrs = output_row_start_ptr + col_offsets
-        tl.store(output_ptrs, softmax_output, mask=mask)
+def softmax_kernel(output_ptr, input_ptr, input_row_stride, output_row_stride,
+                   n_rows, n_cols, BLOCK_SIZE: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < n_cols
+    x = tl.load(input_ptr + row * input_row_stride + cols, mask, other=-float("inf"))
+    x = x.to(tl.float32)
+    x = x - tl.max(x, axis=0)
+    e = tl.exp(x)
+    y = e / tl.sum(e, axis=0)
+    tl.store(output_ptr + row * output_row_stride + cols, y, mask)
 
 
-properties = driver.active.utils.get_device_properties(DEVICE.index)
-NUM_SM = properties["multiprocessor_count"]
-NUM_REGS = properties["max_num_regs"]
-SIZE_SMEM = properties["max_shared_mem"]
-WARP_SIZE = propertis["warpSize"]
-target = triton.runtime.driver.active.get_current_target()
-
-kernels = {}
-
-def softmax(x):
+def softmax(x: torch.Tensor) -> torch.Tensor:
+    """Compute softmax over the last dimension of a 2-D CUDA tensor."""
+    if x.ndim != 2:
+        raise ValueError(f"softmax expects a 2-D tensor, got {x.ndim}-D")
+    if not x.is_cuda or not x.is_floating_point():
+        raise ValueError("softmax expects a floating-point CUDA tensor")
+    if not x.is_contiguous():
+        raise ValueError("softmax currently requires contiguous input")
     n_rows, n_cols = x.shape
-
-    BLOCK_SIZE = triton.next_power_of_2(n_cols)
-
-    num_warps = 8
-    num_stages = 4 if SIZE_SMEM > 200000 else 2
-
+    if n_rows == 0 or n_cols == 0:
+        raise ValueError("softmax does not support empty dimensions")
     y = torch.empty_like(x)
-
-    kernel = softmax_kernel.warmup(y, x, x.stride(0), y_stride(0), n_rows, n_cols, BLOCK_SIZE=BLOCK_SIZE, num_stages = num_stages, num_warps= num_warps, grid=(1, ))
-    kernel._init_handles()
-    n_regs = kernel.n_regs
-    size_smem = kernel.metadata.shared
-
-    if is_hip():
-        NUM_GPRS = NUM_REGS
-        
-        if is_cdna():
-            NUM_GPRS = NUM_REGS*2
-
-        MAX_NUM_THREADS = properties["max_threads_per_sm"]
-        max_num_waves = MAX_NUM_THREADS // WARP_SIZE
-        occupancy = min(NUM_GPRS // WARP_SIZE // n_regs, max_num_waves) // num_warps
-    else:
-        occupancy = NUM_REGS // (n_regs * WARP_SIZE * num_warps)
-
-    occupancy = min(occupancy, SIZE_SMEM // size_smem)
-    num_programs = NUM_SM * occupancy 
-
-    num_programs = min(num_programs, n_rows)
-
-    kernel[(num_programs, 1, 1)](y, x, x.stride(0), y.stride(0), n_rows, n_cols, BLOCK_SIZE, num_stages)
-
+    softmax_kernel[(n_rows,)](
+        y, x, x.stride(0), y.stride(0), n_rows, n_cols,
+        BLOCK_SIZE=triton.next_power_of_2(n_cols), num_warps=4,
+    )
     return y
 

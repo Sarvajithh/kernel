@@ -1,32 +1,35 @@
-import torch
+"""Elementwise vector addition using Triton."""
 
-import triton 
+import torch
+import triton
 import triton.language as tl
 
-DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
 @triton.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask, other=0)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0)
+    tl.store(output_ptr + offsets, x + y, mask=mask)
 
-def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, 
-		BLOCK_SIZE: tl.constexpr,):
-	pid = tl.program_id(axis=0) # 1D launch grid
-	block_start = pid * BLOCK_SIZE
-	offsets = block_start + tl.arange(0, BLOCK_SIZE)
-	
-	mask = offsets < n_elements
 
-	x = tl.load(x_ptr + offsets, mask = mask)
-	y = tl.load(y_ptr + offsets, mask = mask)
+def add(x: torch.Tensor, y: torch.Tensor, block_size: int = 1024) -> torch.Tensor:
+    """Return ``x + y`` for same-shaped, same-dtype CUDA tensors."""
+    if x.shape != y.shape:
+        raise ValueError(f"x and y must have the same shape, got {x.shape} and {y.shape}")
+    if x.device != y.device or not x.is_cuda:
+        raise ValueError("x and y must be on the same CUDA device")
+    if x.dtype != y.dtype or not x.is_floating_point():
+        raise TypeError("x and y must have the same floating-point dtype")
+    if block_size <= 0 or block_size & (block_size - 1):
+        raise ValueError("block_size must be a positive power of two")
 
-	output = x + y
-	tl.store(output_ptr + offsets, output, mask=mask)
+    output = torch.empty_like(x)
+    n_elements = x.numel()
+    if n_elements:
+        add_kernel[(triton.cdiv(n_elements, block_size),)](
+            x, y, output, n_elements, BLOCK_SIZE=block_size
+        )
+    return output
 
-def add(x: torch.Tensor, y: torch.Tensor):
-	output = torch.empty_like(x)
-	assert x.device == DEVICE and y.device == DEVICE and output.device == DEVICE
-	n_elements = output.numel()
-	
-	grid = lambda meta:(triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
-
-	add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
-	return output
