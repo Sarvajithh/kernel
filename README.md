@@ -14,7 +14,7 @@ run on an RTX 4070 Laptop GPU.
 
 ## Benchmark
 
-Open `outputs/kernel_pytorch_benchmark.ipynb` from the project workspace. It
+Open `kernel_pytorch_benchmark.ipynb` from the repository root. It
 compares each kernel with a matching PyTorch operation, reports numerical
 errors and CUDA Graph latency, and plots speedups. The notebook includes quick
 default shapes; set `QUICK = False` for additional sizes.
