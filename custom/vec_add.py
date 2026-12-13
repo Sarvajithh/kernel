@@ -20,6 +20,8 @@ def add(x: torch.Tensor, y: torch.Tensor, block_size: int = 1024) -> torch.Tenso
         raise ValueError(f"x and y must have the same shape, got {x.shape} and {y.shape}")
     if x.device != y.device or not x.is_cuda:
         raise ValueError("x and y must be on the same CUDA device")
+    if not x.is_contiguous() or not y.is_contiguous():
+        raise ValueError("x and y must be contiguous")
     if x.dtype != y.dtype or not x.is_floating_point():
         raise TypeError("x and y must have the same floating-point dtype")
     if block_size <= 0 or block_size & (block_size - 1):
@@ -32,4 +34,7 @@ def add(x: torch.Tensor, y: torch.Tensor, block_size: int = 1024) -> torch.Tenso
             x, y, output, n_elements, BLOCK_SIZE=block_size
         )
     return output
+
+
+vector_add = add
 
