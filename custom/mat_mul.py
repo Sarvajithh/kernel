@@ -11,7 +11,7 @@ def _matmul_kernel(A, B, C, M, N, K,
                    stride_cm, stride_cn,
                    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                    BLOCK_K: tl.constexpr, ACTIVATION: tl.constexpr,
-                   INPUT_PRECISION: tl.constexpr):
+                   INPUT_PRECISION: tl.constexpr, FP16_ACCUMULATE: tl.constexpr):
     pid = tl.program_id(0)
     num_m = tl.cdiv(M, BLOCK_M)
     num_n = tl.cdiv(N, BLOCK_N)
@@ -29,11 +29,17 @@ def _matmul_kernel(A, B, C, M, N, K,
     rk = tl.arange(0, BLOCK_K)
     ap = A + rm[:, None] * stride_am + rk[None, :] * stride_ak
     bp = B + rk[:, None] * stride_bk + rn[None, :] * stride_bn
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    if FP16_ACCUMULATE:
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float16)
+    else:
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k_tile in range(tl.cdiv(K, BLOCK_K)):
         a = tl.load(ap, (rm[:, None] < M) & (rk[None, :] < K - k_tile * BLOCK_K), other=0)
         b = tl.load(bp, (rk[:, None] < K - k_tile * BLOCK_K) & (rn[None, :] < N), other=0)
-        acc = tl.dot(a, b, acc, input_precision=INPUT_PRECISION)
+        if FP16_ACCUMULATE:
+            acc = tl.dot(a, b, acc, out_dtype=tl.float16)
+        else:
+            acc = tl.dot(a, b, acc, input_precision=INPUT_PRECISION)
         ap += BLOCK_K * stride_ak
         bp += BLOCK_K * stride_bk
     if ACTIVATION == "relu":
@@ -49,7 +55,7 @@ def _matmul_kernel(A, B, C, M, N, K,
 
 def matmul(a: torch.Tensor, b: torch.Tensor, activation: str = "",
            block_m: int = 32, block_n: int = 64, block_k: int = 32,
-           num_warps: int = 4) -> torch.Tensor:
+           num_warps: int = 4, *, fp16_accumulate: bool = False) -> torch.Tensor:
     """Compute ``a @ b``; supports FP32, FP16, and BF16 CUDA matrices."""
     if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
         raise ValueError(f"expected compatible 2-D matrices, got {a.shape} and {b.shape}")
@@ -59,10 +65,16 @@ def matmul(a: torch.Tensor, b: torch.Tensor, activation: str = "",
         raise TypeError("a and b must have the same dtype: float32, float16, or bfloat16")
     if activation not in ("", "relu", "leaky_relu"):
         raise ValueError("activation must be '', 'relu', or 'leaky_relu'")
+    if fp16_accumulate and a.dtype != torch.float16:
+        raise TypeError("FP16 accumulation is supported only for FP16 input matrices")
     if min(block_m, block_n, block_k) <= 0:
         raise ValueError("tile dimensions must be positive")
     m, k = a.shape
     _, n = b.shape
+    if min(m, n, k) == 0:
+        raise ValueError("matmul does not support empty dimensions")
+    if any(v & (v - 1) for v in (block_m, block_n, block_k)) or block_k < 16:
+        raise ValueError("tile dimensions must be powers of two and block_k must be at least 16")
     c = torch.empty((m, n), device=a.device, dtype=a.dtype)
     precision = "ieee" if a.dtype == torch.float32 else "ieee"
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
@@ -70,7 +82,18 @@ def matmul(a: torch.Tensor, b: torch.Tensor, activation: str = "",
         a, b, c, m, n, k,
         a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
-        ACTIVATION=activation, INPUT_PRECISION=precision, num_warps=num_warps,
+        ACTIVATION=activation, INPUT_PRECISION=precision,
+        FP16_ACCUMULATE=fp16_accumulate, num_warps=num_warps,
     )
     return c
+
+
+def matmul_fp32acc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Matrix multiply with FP32 accumulation (the default mode)."""
+    return matmul(a, b)
+
+
+def matmul_fp16acc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """FP16-input matrix multiply with FP16 accumulation for Ada Tensor Cores."""
+    return matmul(a, b, fp16_accumulate=True)
 
