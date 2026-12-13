@@ -205,14 +205,14 @@ def _validate(q, k, v):
 
 
 def _launch_fwd(q, k, v, output, lse, causal, scale, store_lse,
-                block_m=64, block_n=32, num_warps=4):
+                block_m=64, block_n=32, num_warps=4, num_stages=2):
     batch, heads, seq, head_dim = q.shape
     block_d = triton.next_power_of_2(head_dim)
     _flash_fwd[(triton.cdiv(seq, block_m), batch * heads)](
         q, k, v, output, lse, seq, head_dim,
         *q.stride(), *k.stride(), *v.stride(), *output.stride(),
         scale, heads, causal, store_lse, head_dim, block_m, block_n, block_d,
-        num_warps=num_warps, num_stages=2,
+        num_warps=num_warps, num_stages=num_stages,
     )
 
 
@@ -295,4 +295,3 @@ def attention_causal(q, k, v):
 
 flash_attention = fused_attention
 attention = fused_attention
-
